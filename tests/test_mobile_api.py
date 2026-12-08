@@ -237,10 +237,13 @@ class TestMobileAPI(HttpCase):
         app = App.create({'name': 'Facture Scanner (test)', 'code': 'scanner_facture'})
         attachment = self.env['ir.attachment'].sudo().create({
             'name': 'facture.apk', 'datas': base64.b64encode(b'PK\x03\x04 fake apk')})
-        self.env['mobile.app.version'].sudo().create({
-            'app_id': app.id, 'version': '9.9.9', 'version_code': 999,
-            'apk_attachment_id': attachment.id,
-        })
+        Version = self.env['mobile.app.version']
+        # Un faux APK : le contrôle du manifeste est propre au catalogue.
+        with patch.object(type(Version), '_check_apk', lambda self: None):
+            Version.sudo().create({
+                'app_id': app.id, 'version': '9.9.9', 'version_code': 999,
+                'apk_attachment_id': attachment.id,
+            })
         response = self._make_request('/api/v1/invoice-scanner/app/update', method='GET', headers=headers)
         data = json.loads(response.content)['data']
         self.assertTrue(data['available'])
