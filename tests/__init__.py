@@ -16,3 +16,4 @@ from . import test_scan_list
 from . import test_ot_manager_profile
 from . import test_duplicates_and_pending
 from . import test_otp_login_exact
+from . import test_client_ip
