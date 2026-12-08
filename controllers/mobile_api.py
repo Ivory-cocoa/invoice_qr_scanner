@@ -28,7 +28,7 @@ from functools import wraps
 import psycopg2
 
 from odoo import http, _, fields
-from odoo.tools import html2plaintext
+from odoo.tools import escape_psql, html2plaintext
 from odoo.http import request, Response
 from odoo.exceptions import AccessError, AccessDenied
 import json
@@ -543,9 +543,15 @@ class InvoiceScannerMobileAPI(http.Controller):
         if not login:
             return False
         Users = request.env['res.users'].sudo()
-        user = Users.search([('login', '=ilike', login)], limit=1)
+        # Égalité sans casse, jamais un motif : « % » et « _ » sont des jokers
+        # pour ILIKE (« fact% » désignait un compte, « % » le premier venu, et
+        # chaque variante échappait à la limite de demandes par identifiant).
+        pattern = escape_psql(login)
+        user = Users.search([('login', '=ilike', pattern)], limit=1)
         if not user:
-            user = Users.search([('email', '=ilike', login)], limit=1)
+            # Par l'e-mail, seulement s'il désigne un seul compte.
+            users = Users.search([('email', '=ilike', pattern)], limit=2)
+            user = users if len(users) == 1 else Users
         if not user or not user.active:
             return False
         if not self._compute_user_role(user):
