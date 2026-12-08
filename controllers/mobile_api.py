@@ -28,7 +28,7 @@ from functools import wraps
 import psycopg2
 
 from odoo import http, _, fields
-from odoo.tools import escape_psql, html2plaintext
+from odoo.tools import config, escape_psql, html2plaintext
 from odoo.http import request, Response
 from odoo.exceptions import AccessError, AccessDenied
 import json
@@ -149,10 +149,18 @@ def safe_error_message(e, generic=None):
 
 
 def get_client_ip():
-    """Obtenir l'adresse IP du client."""
-    if request.httprequest.environ.get('HTTP_X_FORWARDED_FOR'):
-        return request.httprequest.environ['HTTP_X_FORWARDED_FOR'].split(',')[0].strip()
-    return request.httprequest.environ.get('REMOTE_ADDR', 'unknown')
+    """Adresse IP du client, pour les limites de tentatives et les journaux.
+
+    `X-Forwarded-For` n'est lu que derrière le proxy (`proxy_mode`), et seule sa
+    DERNIÈRE entrée compte : c'est celle qu'ajoute le proxy. Les précédentes
+    viennent du client, qui peut les inventer pour échapper aux limites.
+    """
+    httprequest = request.httprequest
+    if config.get('proxy_mode'):
+        hops = [h.strip() for h in (httprequest.headers.get('X-Forwarded-For') or '').split(',')]
+        if hops[-1]:
+            return hops[-1]
+    return httprequest.remote_addr or 'unknown'
 
 
 def get_json_body():
