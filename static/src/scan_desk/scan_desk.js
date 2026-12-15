@@ -22,6 +22,16 @@ const BURST_GAP_MS = 80;
 const BURST_KEY_MS = 35;
 const BURST_MIN_LENGTH = 12;
 
+// Touches physiques qui portent un caractère (KeyboardEvent.code) : leur
+// POSITION ne dépend ni du clavier réglé sur le poste ni de « Verr. Maj ».
+const CHARACTER_CODE =
+    /^(Key[A-Z]|Digit[0-9]|Numpad([0-9]|Decimal|Add|Subtract|Multiply|Divide)|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Space)$/;
+// Touche sans caractère sur CE poste (touche morte, saisie assistée) : la
+// douchette, elle, y a bien tapé un caractère.
+const SILENT_KEYS = ["Dead", "Process", "Unidentified"];
+const KEY_SHIFT = 1;
+const KEY_ALTGR = 2;
+
 const STATUS = {
     success: { css: "success", icon: "fa-check-circle", tone: [880, 1320] },
     pending: { css: "info", icon: "fa-arrow-circle-right", tone: [880, 1100] },
@@ -35,19 +45,33 @@ const STATUS = {
  *
  * La douchette « tape » le contenu du QR-code puis, selon son réglage, Entrée
  * ou Tabulation. Sans suffixe, un silence de IDLE_SUBMIT_MS clôt la lecture.
+ *
+ * Chaque lecture est rendue sous deux formes : le texte que le poste a lu
+ * (il dépend de son clavier et de « Verr. Maj ») et la suite des touches
+ * physiques enfoncées (elle n'en dépend pas). Le serveur s'appuie sur les
+ * touches dès que le texte est déformé.
  */
 export class ScanBuffer {
     constructor(onScan) {
         this.onScan = onScan;
-        this.text = "";
         this.timer = null;
+        this.reset();
+    }
+
+    reset() {
+        this.text = "";
+        this.keys = [];
+        this.strokes = 0;
+        // Faux dès qu'une frappe n'a pas de touche physique connue (clavier
+        // virtuel, certains lecteurs Bluetooth) : le texte seul fait foi.
+        this.keysComplete = true;
     }
 
     /** Renvoie true si la frappe a été prise (à ne pas laisser au navigateur). */
     handleKey(ev) {
         const key = ev.key;
         if (key === "Enter" || key === "Tab") {
-            if (!this.text) {
+            if (!this.strokes) {
                 return false;
             }
             this.flush();
@@ -58,18 +82,31 @@ export class ScanBuffer {
         if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
             return false;
         }
-        if (!key || key.length !== 1) {
-            return false; // Shift, touches mortes, flèches, F5…
+        const printable = Boolean(key) && key.length === 1;
+        const physical = CHARACTER_CODE.test(ev.code || "");
+        if (!printable && !(physical && SILENT_KEYS.includes(key))) {
+            return false; // Shift, flèches, F5…
         }
-        if (this.text.length < MAX_LENGTH) {
-            this.text += key;
+        if (this.strokes < MAX_LENGTH) {
+            this.strokes += 1;
+            if (printable) {
+                this.text += key;
+            }
+            if (physical) {
+                this.keys.push([
+                    ev.code,
+                    (ev.shiftKey ? KEY_SHIFT : 0) | (ev.altKey ? KEY_ALTGR : 0),
+                ]);
+            } else {
+                this.keysComplete = false;
+            }
         }
         browser.clearTimeout(this.timer);
         this.timer = browser.setTimeout(() => {
-            if (this.text.length >= MIN_IDLE_LENGTH) {
+            if (this.strokes >= MIN_IDLE_LENGTH) {
                 this.flush();
             } else {
-                this.text = ""; // frappe isolée : pas une lecture
+                this.reset(); // frappe isolée : pas une lecture
             }
         }, IDLE_SUBMIT_MS);
         return true;
@@ -78,15 +115,16 @@ export class ScanBuffer {
     flush() {
         browser.clearTimeout(this.timer);
         const text = this.text.trim();
-        this.text = "";
-        if (text) {
-            this.onScan(text);
+        const keys = this.keysComplete && this.keys.length ? this.keys : null;
+        this.reset();
+        if (text || keys) {
+            this.onScan(text, keys);
         }
     }
 
     destroy() {
         browser.clearTimeout(this.timer);
-        this.text = "";
+        this.reset();
     }
 }
 
@@ -138,7 +176,7 @@ export class InvoiceScanDesk extends Component {
         this.queue = [];
         this.lastText = "";
         this.lastTime = 0;
-        this.buffer = new ScanBuffer((text) => this.enqueue(text));
+        this.buffer = new ScanBuffer((text, keys) => this.enqueue(text, keys));
 
         this.onKeydown = (ev) => {
             if (!this.state.canScan || isTypingTarget(ev.target)) {
@@ -186,7 +224,7 @@ export class InvoiceScanDesk extends Component {
     // File d'attente : aucune lecture n'est perdue ni traitée en parallèle
     // ------------------------------------------------------------------
 
-    enqueue(text) {
+    enqueue(text, keys = null) {
         // Un formulaire attend : le scan suivant l'effacerait. Il est refusé,
         // bruyamment, tant que le formulaire n'est ni validé ni abandonné.
         if (this.state.current && this.state.current.form) {
@@ -195,13 +233,15 @@ export class InvoiceScanDesk extends Component {
             return;
         }
         const now = Date.now();
-        if (text === this.lastText && now - this.lastTime < REBOUND_MS) {
+        // Sans caractère lu (touches mortes), les touches identifient la lecture.
+        const identity = text || JSON.stringify(keys);
+        if (identity === this.lastText && now - this.lastTime < REBOUND_MS) {
             this.lastTime = now;
             return; // même étiquette relue par rebond
         }
-        this.lastText = text;
+        this.lastText = identity;
         this.lastTime = now;
-        this.queue.push(text);
+        this.queue.push({ text, keys });
         this.state.queued = this.queue.length;
         this.processQueue();
     }
@@ -212,13 +252,17 @@ export class InvoiceScanDesk extends Component {
         }
         this.state.busy = true;
         while (this.queue.length) {
-            const text = this.queue.shift();
+            const { text, keys } = this.queue.shift();
             this.state.queued = this.queue.length;
             let card;
             try {
+                const options = { modes: { ...this.state.modes } };
+                if (keys) {
+                    options.keys = keys;
+                }
                 card = await this.orm.silent.call("invoice.scan.desk", "desk_scan", [
                     text,
-                    { modes: { ...this.state.modes } },
+                    options,
                 ]);
             } catch {
                 card = {

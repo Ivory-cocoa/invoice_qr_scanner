@@ -161,8 +161,9 @@
                                 <div class="fs-5 fw-bold mb-2">Scannez ce QR-code avec la douchette</div>
                                 <p class="mb-2">
                                     Odoo compare ce que la douchette tape avec le contenu attendu
-                                    et dit si elle est bien réglée pour ce poste
-                                    (clavier français, majuscules).
+                                    et dit si elle est réglée comme ce poste (clavier français
+                                    ou anglais, « Verr. Maj »). Sur cet écran, un désaccord est
+                                    corrigé automatiquement.
                                 </p>
                                 <div class="text-muted small">Contenu attendu</div>
                                 <code class="d-block text-break" t-esc="state.testText"/>

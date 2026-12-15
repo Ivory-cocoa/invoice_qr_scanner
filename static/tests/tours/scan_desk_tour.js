@@ -196,3 +196,94 @@ registry.category("web_tour.tours").add("invoice_scan_desk_manual_tour", {
         },
     ],
 });
+
+// ---------------------------------------------------------------------
+// Clavier du poste différent de celui de la douchette, « Verr. Maj »
+// ---------------------------------------------------------------------
+
+const UUID_DEC = "01a26508-4084-7eef-b036-5aac625fcfbc";
+const URL_DEC = "https://www.services.fne.dgi.gouv.ci/fr/verification/" + UUID_DEC;
+
+/** Touche physique et Maj d'une douchette réglée en clavier anglais. */
+function usStroke(char) {
+    const punctuation = { ":": ["Semicolon", true], "/": ["Slash", false], ".": ["Period", false], "-": ["Minus", false] };
+    if (punctuation[char]) {
+        return punctuation[char];
+    }
+    return /[0-9]/.test(char) ? ["Digit" + char, false] : ["Key" + char.toUpperCase(), false];
+}
+
+/** La même, réglée en clavier français (chiffres avec Maj, a/q, z/w…). */
+function frStroke(char) {
+    const moved = {
+        a: ["KeyQ", false], q: ["KeyA", false], z: ["KeyW", false], w: ["KeyZ", false],
+        m: ["Semicolon", false], ":": ["Period", false], "/": ["Period", true],
+        ".": ["Comma", true], "-": ["Digit6", false],
+    };
+    if (moved[char]) {
+        return moved[char];
+    }
+    return /[0-9]/.test(char) ? ["Digit" + char, true] : ["Key" + char.toUpperCase(), false];
+}
+
+/**
+ * Tape `text` comme une douchette branchée sur un poste qui lit `received`
+ * à la place : seules les touches physiques (code, Maj) disent vrai.
+ */
+function typeKeys(text, stroke, received) {
+    [...text].forEach((char, index) => {
+        const [code, shiftKey] = stroke(char);
+        const key = received(char, index);
+        document.body.dispatchEvent(
+            new KeyboardEvent("keydown", { key, code, shiftKey, bubbles: true, cancelable: true })
+        );
+    });
+    document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true })
+    );
+}
+
+/**
+ * Poste réglé sur un clavier sans rapport (arabe), touches mortes, puis
+ * douchette française : la facture est reconnue par ses touches physiques.
+ * Lancé par tests/test_scan_desk.py.
+ */
+registry.category("web_tour.tours").add("invoice_scan_desk_keys_tour", {
+    test: true,
+    steps: () => [
+        {
+            content: "Douchette anglaise, poste en clavier arabe : texte illisible",
+            trigger: ".o_scan_desk_ready",
+            run: () => typeKeys(URL_DEC, usStroke, () => "ض"),
+        },
+        {
+            content: "Facture créée, correction signalée",
+            trigger: ".o_scan_desk_card[data-status=success][data-kind=dgi]:contains('corrigé automatiquement')",
+            // Aucune touche ne donne de caractère sur ce poste (touches mortes)
+            run: () => typeKeys(URL_DEC, usStroke, () => "Dead"),
+        },
+        {
+            content: "Même facture relue sans aucun caractère : doublon",
+            trigger: ".o_scan_desk_history_row:nth-child(2)",
+            // Douchette réglée en français, « Verr. Maj » actif sur le poste
+            run: () => typeKeys(URL_DEC, frStroke, (char) => char.toUpperCase() + ""),
+        },
+        {
+            content: "Troisième lecture : encore un doublon, rien de créé",
+            trigger: ".o_scan_desk_history_row:nth-child(3)",
+            run: () => {},
+        },
+        {
+            content: "Une réussie, deux doublons, aucun échec",
+            trigger: ".o_scan_desk_count_success:contains('1 réussie')",
+            run: () => {
+                const failed = document.querySelectorAll(
+                    ".o_scan_desk_card[data-status=unknown], .o_scan_desk_card[data-status=error]"
+                );
+                if (failed.length) {
+                    throw new Error("Une lecture n'a pas été reconnue");
+                }
+            },
+        },
+    ],
+});

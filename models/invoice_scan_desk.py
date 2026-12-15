@@ -27,7 +27,7 @@ from odoo.tools.misc import format_date, formatLang
 
 from .scanner_input import (
     KEYBOARD_LAYOUT_WARNING, SCANNER_TEST_TEXT, check_scanner_test,
-    clean_scan, parse_dgi_qr)
+    clean_scan, decode_keys, parse_dgi_qr)
 
 _logger = logging.getLogger(__name__)
 
@@ -122,34 +122,80 @@ class InvoiceScanDesk(models.AbstractModel):
                 raw=raw), None
 
     @api.model
+    def _desk_candidates(self, text, options):
+        """Lectures possibles d'un scan : liste de ``(texte, corrigé)``.
+
+        L'écran transmet le texte reçu ET les touches physiques enfoncées
+        (``options['keys']``). Le texte dépend du clavier du poste et de son
+        verrouillage des majuscules ; les touches, non, mais il faut les
+        relire selon le réglage de la douchette, inconnu : il y a une
+        relecture par réglage connu.
+
+        * Le texte reçu est l'une de ces relectures : le poste est sur un
+          clavier connu, sans verrouillage. Il passe en premier, les autres
+          relectures ensuite (douchette et poste réglés différemment).
+        * Sinon le poste a déformé le texte : les relectures passent
+          d'abord, le texte reçu en dernier recours (ses propres corrections
+          restent possibles, voir ``parse_dgi_qr``).
+
+        Aucune lecture n'est crue sur parole : c'est la reconnaissance du
+        QR-code (``_desk_handlers``) qui tranche.
+        """
+        decoded = decode_keys(options.get('keys'))
+        if text in decoded:
+            texts = [text] + [other for other in decoded if other != text]
+        else:
+            texts = decoded + ([text] if text else [])
+        return [(candidate, candidate != text) for candidate in texts]
+
+    @api.model
     def desk_scan(self, raw, options=None):
         """Traite une lecture de la douchette et renvoie la carte à afficher.
 
-        ``options`` : ``{'modes': {sorte: mode choisi à l'écran}}``.
+        ``options`` : ``{'modes': {sorte: mode choisi à l'écran}, 'keys':
+        touches physiques de la lecture (``scanner_input.decode_keys``)}``.
+        Les fonctions de reconnaissance reçoivent en plus ``layout_fixed`` :
+        vrai si le texte vient des touches et non de ce que le poste a lu.
         """
         text = clean_scan(raw if isinstance(raw, str) else '')
         options = options if isinstance(options, dict) else {}
-        if not text:
+        candidates = self._desk_candidates(text, options)
+        if not candidates:
             return self._desk_card(
                 False, 'unknown', _("Lecture vide ou illisible"),
                 message=_("Rien d'exploitable n'a été reçu. Scannez à "
                           "nouveau le QR-code."))
-        for handler in self._desk_handlers():
-            card, error = self._desk_contained(
-                lambda: handler(text, options), raw=text)
-            if error:
-                return self._desk_card(
-                    False, 'error', _("Scan refusé"), message=error, raw=text)
-            if card:
-                return card
+        for candidate, fixed in candidates:
+            candidate_options = dict(options, layout_fixed=fixed)
+            for handler in self._desk_handlers():
+                card, error = self._desk_contained(
+                    lambda: handler(candidate, candidate_options),
+                    raw=candidate)
+                if error:
+                    return self._desk_card(
+                        False, 'error', _("Scan refusé"), message=error,
+                        raw=candidate)
+                if card:
+                    if fixed and card.get('kind') and \
+                            KEYBOARD_LAYOUT_WARNING not in card['warnings']:
+                        card['warnings'].append(KEYBOARD_LAYOUT_WARNING)
+                    return card
+        # Trace pour le diagnostic à distance : ce que le poste a reçu, et
+        # ce que les touches voulaient dire.
+        _logger.info(
+            "Poste de scan : contenu non reconnu (utilisateur %s) : %r ; "
+            "relectures par les touches : %r", self.env.user.login,
+            text[:RAW_PREVIEW_LENGTH],
+            [candidate[:RAW_PREVIEW_LENGTH]
+             for candidate, fixed in candidates if fixed])
         return self._desk_card(
             False, 'unknown', _("QR-code non reconnu"),
             message=_("Ce contenu n'est ni une facture certifiée par la DGI "
                       "ni un autre QR-code connu d'Odoo. S'il ressemble à "
                       "une suite de signes sans rapport avec le document, "
-                      "la douchette est réglée sur un autre clavier que le "
-                      "poste : utilisez « Tester la douchette »."),
-            raw=text)
+                      "utilisez « Tester la douchette » et transmettez le "
+                      "texte ci-dessous à l'administrateur."),
+            raw=text or candidates[0][0])
 
     @api.model
     def desk_submit(self, kind, payload, values):
@@ -235,25 +281,47 @@ class InvoiceScanDesk(models.AbstractModel):
         verdict = check_scanner_test(text)
         if not verdict:
             return None
-        if verdict == 'ok':
+        if verdict == 'ok' and not options.get('layout_fixed'):
             return self._desk_card(
                 False, 'success', _("Douchette bien réglée"),
                 message=_("Tous les caractères du QR-code de contrôle sont "
                           "arrivés intacts : ce poste est prêt."))
+        # Dans tous les autres cas le QR-code de contrôle a été RECONNU :
+        # ce poste de scan corrige de lui-même. La carte dit ce qui diffère,
+        # et ce qu'il faudrait régler pour scanner ailleurs que sur cet écran.
+        usable = _("Ce poste de scan corrige de lui-même : vous pouvez "
+                   "scanner ici sans rien changer.")
+        if verdict == 'ok':
+            return self._desk_card(
+                False, 'success', _("Douchette utilisable sur ce poste"),
+                message=_(
+                    "Le clavier de la douchette ne correspond pas à celui "
+                    "du poste (ou « Verr. Maj » est actif). %(usable)s "
+                    "Dans un autre écran, le texte scanné arriverait "
+                    "déformé.", usable=usable))
         if verdict == 'caps':
             return self._desk_card(
-                False, 'error', _("Verrouillage des majuscules actif"),
-                message=_("Les majuscules et les minuscules sont inversées. "
-                          "Désactivez la touche « Verr. Maj » du poste, "
-                          "puis refaites le test."),
+                False, 'pending', _("Verrouillage des majuscules actif"),
+                message=_(
+                    "La touche « Verr. Maj » du poste est active. "
+                    "%(usable)s Désactivez-la tout de même : elle déforme "
+                    "aussi ce que vous tapez.", usable=usable),
+                raw=text)
+        if verdict == 'qwerty':
+            return self._desk_card(
+                False, 'pending', _("Douchette réglée en clavier anglais"),
+                message=_(
+                    "La douchette est en QWERTY alors que le poste est en "
+                    "AZERTY. %(usable)s Pour scanner aussi dans les autres "
+                    "écrans d'un PC, scannez le code « clavier français / "
+                    "AZERTY » de la notice de la douchette.", usable=usable),
                 raw=text)
         return self._desk_card(
-            False, 'error', _("Douchette réglée en clavier anglais"),
-            message=_("La douchette est en QWERTY alors que le poste est en "
-                      "AZERTY. Odoo corrige les factures DGI et les "
-                      "connaissements, mais réglez la douchette en clavier "
-                      "français : scannez le code « clavier français / "
-                      "AZERTY » de sa notice, puis refaites le test."),
+            False, 'pending',
+            _("Douchette et poste sur deux claviers différents"),
+            message=_(
+                "La douchette n'est pas réglée sur le même clavier que le "
+                "poste. %(usable)s", usable=usable),
             raw=text)
 
     # ------------------------------------------------------------------

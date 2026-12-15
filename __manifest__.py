@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Scanner QR Factures Fournisseur',
-    'version': '17.0.1.17.1',
+    'version': '17.0.1.18.0',
     'category': 'Accounting/Invoicing',
     'summary': 'Création de factures fournisseur par scan QR-code DGI',
     'description': """
@@ -19,7 +19,8 @@ Ce module permet de :
   la nature auprès de la DGI) avec compte-rendu ligne à ligne
 - Poste de scan à la douchette (lecteur USB ou Bluetooth) : scan des factures
   DGI depuis Odoo, sans application mobile ni programme à installer ; les
-  autres modules y branchent leurs QR-codes (connaissements CCC)
+  autres modules y branchent leurs QR-codes (connaissements CCC); la lecture
+  ne dépend ni du clavier réglé sur le poste ni du verrouillage des majuscules
 
 Application mobile Flutter (APK Android) et application web installable
 (PWA, servie sur /facture) pour les utilisateurs sans téléphone Android.
