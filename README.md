@@ -69,9 +69,16 @@ ouvre l'écran, on scanne.
 - **Fin de lecture** : suffixe Entrée ou Tabulation de la douchette, ou à
   défaut 0,4 s de silence. Les lectures sont traitées une par une, dans
   l'ordre ; une relecture par rebond (même QR dans les 3 s) est ignorée.
-- **Douchette en QWERTY sur poste AZERTY** : le texte déformé est corrigé et
-  signalé (`models/scanner_input.py`). Mieux vaut tout de même régler la
-  douchette en clavier français (code de configuration de sa notice).
+- **Douchette et poste réglés différemment** (douchette en QWERTY sur poste
+  AZERTY ou l'inverse, PC ou Mac, « Verr. Maj » actif, clavier du poste dans
+  une autre langue) : la lecture passe quand même. L'écran transmet les
+  **touches physiques** enfoncées par la douchette, qui ne dépendent pas du
+  clavier du poste ; le serveur les relit selon les réglages de douchette
+  connus (anglais, français) et ne retient que ce qui est reconnu
+  (`models/scanner_input.py`). À défaut de touches (texte collé), le texte
+  déformé est corrigé pour les couples douchette / poste connus. La carte
+  signale la correction ; un contenu non reconnu est écrit au journal du
+  serveur (« Poste de scan : contenu non reconnu »).
 - **Retour immédiat** : carte verte (créé), orange (déjà scanné), rouge
   (échec, avec la cause), bip différent pour chacun, historique de la séance.
 - **« Saisir au clavier »** : pour coller le contenu d'un QR-code lu ailleurs.
@@ -84,8 +91,9 @@ ouvre l'écran, on scanne.
   manuelle (fournisseur, NCC, n°, date, montant, nature). Le scan est marqué
   « saisie manuelle », sa nature « à confirmer ».
 - **« Tester la douchette »** : affiche un QR-code de contrôle. Sa relecture
-  dit si la douchette est bien réglée (clavier français, majuscules) — à faire
-  à l'installation de chaque poste.
+  dit si la douchette est réglée comme le poste (clavier, « Verr. Maj ») et,
+  sinon, que l'écran corrige de lui-même — à faire à l'installation de chaque
+  poste.
 - **Scan pendant une saisie** : si la douchette est déclenchée alors que le
   curseur est dans un champ d'un formulaire de carte, la rafale est reconnue à
   sa vitesse, retirée du champ et traitée comme une lecture (suffixe Entrée

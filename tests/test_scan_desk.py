@@ -14,8 +14,9 @@ from odoo.tests import HttpCase, TransactionCase, new_test_user, tagged
 
 from ..models.fne_api import FneApiError
 from ..models.scanner_input import (
-    QWERTY_ON_AZERTY_MAC, QWERTY_ON_AZERTY_WINDOWS, SCANNER_TEST_TEXT,
-    check_scanner_test, clean_scan, parse_dgi_qr)
+    KEY_ALTGR, KEY_SHIFT, KEYBOARD_LAYOUT_WARNING, QWERTY_ON_AZERTY_MAC,
+    QWERTY_ON_AZERTY_WINDOWS, SCANNER_TEST_TEXT, check_scanner_test,
+    clean_scan, decode_keys, parse_dgi_qr)
 from .test_fne_api import FNE_PAYLOAD, FNE_REFUND_PAYLOAD, _FakeResponse
 
 UUID = '019bd62c-467e-7000-82ac-45c8389c7f05'
@@ -27,6 +28,71 @@ def typed_on_azerty(text, table):
     """Ce que le poste reçoit quand une douchette QWERTY « tape » ``text``."""
     typed = {wanted: received for received, wanted in table.items()}
     return ''.join(typed.get(char, char) for char in text)
+
+
+# Facture du 10/12/2026 que la douchette ne lisait plus, et ce que le poste
+# en recevait selon les réglages (relevés par simulation des claviers).
+UUID_DEC = '01a26508-4084-7eef-b036-5aac625fcfbc'
+URL_DEC = 'https://www.services.fne.dgi.gouv.ci/fr/verification/' + UUID_DEC
+MANGLED_DEC = {
+    "douchette anglaise, poste Windows français, Verr. Maj actif":
+        'HTTPSm§§ZZZ/SERVICES/FNE/DGI/GOUV/CI§FR§VERIFICQTION§'
+        '01Q26508°4084°7EEF°B036°5QQC625FCFBC',
+    "douchette anglaise, poste Windows français, Verr. Maj relâché par Maj":
+        'HTTPSM!!zzz:services:fne:dgi:gouv:ci!fr!verificqtion!'
+        'à&qé-(à_)\'à_\')èeef)bà"-)(qqc-é(fcfbc',
+    "douchette française, poste Windows français, Verr. Maj actif":
+        'HTTPS/::WWW;SERVICES;FNE;DGI;GOUV;CI:FR:VERIFICATION:'
+        'à&Aé-(à_6\'à_\'6èEEF6Bà"-6(AAC-é(FCFBC',
+    "douchette française, poste Windows français, Verr. Maj relâché par Maj":
+        'HTTPS///www.services.fne.dgi.gouv.ci/fr/verification/' + UUID_DEC,
+    "douchette française sur Mac":
+        'https://www.services.fne.dgi.gouv.ci/fr/verification/'
+        '01a26508§4084§7eef§b036§5aac625fcfbc',
+    "douchette française sur Mac, Verr. Maj actif":
+        'HTTPS://WWW.SERVICES.FNE.DGI.GOUV.CI/FR/VERIFICATION/'
+        '01A26508§4084§7EEF§B036§5AAC625FCFBC',
+    "douchette anglaise sur Mac, Verr. Maj actif":
+        'HTTPSM==ZZZ:SERVICES:FNE:DGI:GOUV:CI=FR=VERIFICQTION='
+        'À&QÉ§(À!)\'À!\')ÈEEF)BÀ"§)(QQC§É(FCFBC',
+    "douchette française, poste en clavier anglais":
+        'https.>>zzz<services<fne<dgi<gouv<ci>fr>verificqtion>'
+        ')!q@^%)*6$)*$6&eef6b)#^6%qqc^@%fcfbc',
+    "douchette française, poste en clavier anglais, Verr. Maj actif":
+        'HTTPS.>>ZZZ<SERVICES<FNE<DGI<GOUV<CI>FR>VERIFICQTION>'
+        ')!Q@^%)*6$)*$6&EEF6B)#^6%QQC^@%FCFBC',
+}
+
+# Touches physiques d'une douchette, par caractère : (touche, Maj).
+_LETTER_KEYS = {char: ('Key' + char.upper(), False)
+                for char in 'abcdefghijklmnopqrstuvwxyz'}
+US_KEYS = dict(
+    _LETTER_KEYS,
+    **{str(d): ('Digit%d' % d, False) for d in range(10)},
+    **{':': ('Semicolon', True), '/': ('Slash', False),
+       '.': ('Period', False), '-': ('Minus', False),
+       ',': ('Comma', False), ';': ('Semicolon', False),
+       '_': ('Minus', True), ' ': ('Space', False)})
+FR_KEYS = dict(
+    _LETTER_KEYS,
+    **{str(d): ('Digit%d' % d, True) for d in range(10)},
+    **{'a': ('KeyQ', False), 'q': ('KeyA', False), 'z': ('KeyW', False),
+       'w': ('KeyZ', False), 'm': ('Semicolon', False),
+       ':': ('Period', False), '/': ('Period', True),
+       '.': ('Comma', True), '-': ('Digit6', False),
+       ',': ('KeyM', False), ';': ('Comma', False),
+       '_': ('Digit8', False), ' ': ('Space', False)})
+
+
+def strokes(text, keymap):
+    """Touches physiques qu'une douchette enfonce pour « taper » ``text``."""
+    keys = []
+    for char in text:
+        code, shift = keymap[char.lower()]
+        if char.isalpha() and char.isupper():
+            shift = True
+        keys.append([code, KEY_SHIFT if shift else 0])
+    return keys
 
 
 def ensure_xof(env):
@@ -64,6 +130,48 @@ class TestScannerInput(TransactionCase):
         self.assertEqual(parse_dgi_qr(mangled), {
             'qr_uuid': UUID, 'qr_url': URL, 'layout_fixed': True})
 
+    def test_every_known_keyboard_mismatch(self):
+        """La facture qui ne passait plus, sous chaque déformation connue."""
+        for case, mangled in MANGLED_DEC.items():
+            parsed = parse_dgi_qr(mangled)
+            self.assertTrue(parsed, case)
+            self.assertEqual(parsed['qr_uuid'], UUID_DEC, case)
+            # L'adresse conservée est toujours l'adresse propre
+            self.assertEqual(parsed['qr_url'], URL_DEC, case)
+
+    def test_fix_never_invents_an_invoice(self):
+        """Une correction ne vaut que pour une adresse DGI complète."""
+        other = 'https://www.example.com/fr/verification/' + UUID_DEC
+        for table in (QWERTY_ON_AZERTY_WINDOWS, QWERTY_ON_AZERTY_MAC):
+            self.assertIsNone(parse_dgi_qr(typed_on_azerty(other, table)))
+            # Domaine de la DGI, mais pas d'UUID entier derrière
+            self.assertIsNone(parse_dgi_qr(typed_on_azerty(
+                URL_DEC[:-4], table)))
+        for mangled in MANGLED_DEC.values():
+            self.assertIsNone(parse_dgi_qr(mangled[:60]))
+
+    def test_decode_keys(self):
+        """Les touches physiques redonnent le texte, quel que soit le poste."""
+        self.assertEqual(decode_keys(strokes(URL_DEC, US_KEYS))[0], URL_DEC)
+        self.assertIn(URL_DEC, decode_keys(strokes(URL_DEC, FR_KEYS)))
+        self.assertIn(SCANNER_TEST_TEXT,
+                      decode_keys(strokes(SCANNER_TEST_TEXT, US_KEYS)))
+        self.assertIn(SCANNER_TEST_TEXT,
+                      decode_keys(strokes(SCANNER_TEST_TEXT, FR_KEYS)))
+        # Pavé numérique et AltGr du clavier français
+        self.assertEqual(
+            decode_keys([['Numpad4', 0], ['NumpadSubtract', 0],
+                         ['Numpad2', 0]]), ['4-2'])
+        self.assertIn('a@b', decode_keys(
+            [['KeyQ', 0], ['Digit0', KEY_ALTGR], ['KeyB', 0]]))
+
+    def test_decode_keys_rejects_anything_odd(self):
+        for keys in (None, '', [], 'KeyA', [['KeyA']], [['KeyA', '0']],
+                     [['KeyA', True]], [[1, 0]], [['F5', 0]],
+                     [['KeyA', 0]] * 2001, {'KeyA': 0}):
+            self.assertEqual(decode_keys(keys), [], keys if not isinstance(
+                keys, list) else str(keys)[:40])
+
     def test_not_a_dgi_qr(self):
         for text in (
                 '', '   ', UUID,  # un UUID seul ne prouve rien
@@ -77,6 +185,15 @@ class TestScannerInput(TransactionCase):
         self.assertEqual(check_scanner_test(SCANNER_TEST_TEXT + '\r'), 'ok')
         self.assertEqual(check_scanner_test(SCANNER_TEST_TEXT.swapcase()),
                          'caps')
+        # Verr. Maj d'un poste Windows français : chiffres et ponctuation
+        # changent aussi (douchette française, puis anglaise)
+        self.assertEqual(check_scanner_test(
+            'icp6test6douchette:à&é"\'(-è_ç:AZQWM:azqwm:/;?.68'), 'caps')
+        self.assertEqual(check_scanner_test(
+            'icp°test°douchette§0123456789§QWAZ?§qwaz,§m/.M°)'), 'caps')
+        # Douchette française sur Mac, ou sur un poste en clavier anglais
+        self.assertEqual(check_scanner_test(
+            'ICP§TEST§DOUCHETTE/0123456789/azqwm/AZQWM/:.,;§!'), 'layout')
         for table in (QWERTY_ON_AZERTY_WINDOWS, QWERTY_ON_AZERTY_MAC):
             mangled = typed_on_azerty(SCANNER_TEST_TEXT, table)
             self.assertNotEqual(mangled, SCANNER_TEST_TEXT)
@@ -196,6 +313,56 @@ class TestScanDesk(TransactionCase):
         self.assertEqual(card['status'], 'success', card)
         self.assertTrue(card['warnings'])
         self.assertEqual(self._records().qr_url, URL)
+
+    def _scan_keys(self, text, keys, user=None):
+        with patch(REQUESTS_GET, return_value=_FakeResponse()):
+            return self.Desk.with_user(user or self.verifier).desk_scan(
+                text, {'keys': keys})
+
+    def test_keys_prevail_over_a_mangled_text(self):
+        """Texte illisible (clavier arabe du poste), touches intactes."""
+        card = self._scan_keys('ضصثقفغ' * 15, strokes(URL, US_KEYS))
+        self.assertEqual(card['status'], 'success', card)
+        self.assertIn(KEYBOARD_LAYOUT_WARNING, card['warnings'])
+        self.assertEqual(self._records().qr_url, URL)
+
+    def test_keys_alone_are_enough(self):
+        """Aucun caractère lu (touches mortes) : les touches suffisent."""
+        card = self._scan_keys('', strokes(URL, FR_KEYS))
+        self.assertEqual(card['status'], 'success', card)
+        self.assertEqual(self._records().qr_uuid, UUID)
+
+    def test_consistent_keys_raise_no_warning(self):
+        card = self._scan_keys(URL, strokes(URL, US_KEYS))
+        self.assertEqual(card['status'], 'success', card)
+        self.assertNotIn(KEYBOARD_LAYOUT_WARNING, card['warnings'])
+
+    def test_caps_lock_on_a_french_windows_desk(self):
+        """Le cas qui bloquait : sans les touches (ancien écran en cache),
+        le texte déformé par « Verr. Maj » est tout de même relu."""
+        mangled = MANGLED_DEC[
+            "douchette anglaise, poste Windows français, Verr. Maj actif"]
+        with patch(REQUESTS_GET, return_value=_FakeResponse()) as get:
+            card = self.Desk.with_user(self.verifier).desk_scan(mangled)
+        self.assertEqual(card['status'], 'success', card)
+        self.assertIn(KEYBOARD_LAYOUT_WARNING, card['warnings'])
+        self.assertIn(UUID_DEC, get.call_args.args[0])
+        self.assertEqual(self.ScanRecord.search(
+            [('qr_uuid', '=', UUID_DEC)]).qr_url, URL_DEC)
+
+    def test_unusable_keys_fall_back_on_the_text(self):
+        for keys in ([['F5', 0]], 'n\'importe quoi', [['KeyA', 0]] * 3):
+            card = self._scan_keys(URL, keys)
+            self.assertIn(card['status'], ('success', 'duplicate'), keys)
+
+    def test_unknown_content_is_logged_for_diagnosis(self):
+        with self.assertLogs(
+                'odoo.addons.invoice_qr_scanner.models.invoice_scan_desk',
+                level='INFO') as logs:
+            card = self._scan_keys('كلام', strokes('bonjour', US_KEYS))
+        self.assertEqual(card['status'], 'unknown', card)
+        self.assertIn('bonjour', logs.output[0])
+        self.assertIn(self.verifier.login, logs.output[0])
 
     def test_dgi_down_records_nothing(self):
         with patch(REQUESTS_GET, side_effect=requests.exceptions.Timeout()):
@@ -458,12 +625,29 @@ class TestScanDesk(TransactionCase):
         card = Desk.desk_scan(SCANNER_TEST_TEXT)
         self.assertEqual((card['status'], card['title']),
                          ('success', "Douchette bien réglée"))
-        card = Desk.desk_scan(
-            typed_on_azerty(SCANNER_TEST_TEXT, QWERTY_ON_AZERTY_WINDOWS))
-        self.assertEqual(card['status'], 'error')
+        # Désaccord de clavier : reconnu, donc corrigé — le poste est
+        # utilisable, la carte dit seulement ce qui diffère.
+        mangled = typed_on_azerty(SCANNER_TEST_TEXT, QWERTY_ON_AZERTY_WINDOWS)
+        card = Desk.desk_scan(mangled)
+        self.assertEqual(card['status'], 'pending')
         self.assertIn('QWERTY', card['message'])
         card = Desk.desk_scan(SCANNER_TEST_TEXT.swapcase())
         self.assertIn('majuscules', card['title'])
+        # Avec les touches, le diagnostic précis est gardé…
+        card = Desk.desk_scan(
+            mangled, {'keys': strokes(SCANNER_TEST_TEXT, US_KEYS)})
+        self.assertEqual((card['status'], card['title']),
+                         ('pending', "Douchette réglée en clavier anglais"))
+        # … et un texte que rien ne sait corriger (clavier arabe du poste)
+        # n'empêche pas le verdict : la douchette est utilisable.
+        card = Desk.desk_scan(
+            'ضصثقفغ' * 8, {'keys': strokes(SCANNER_TEST_TEXT, US_KEYS)})
+        self.assertEqual((card['status'], card['title']),
+                         ('success', "Douchette utilisable sur ce poste"))
+        # Touches et texte d'accord : la douchette est bien réglée
+        card = Desk.desk_scan(
+            SCANNER_TEST_TEXT, {'keys': strokes(SCANNER_TEST_TEXT, FR_KEYS)})
+        self.assertEqual(card['title'], "Douchette bien réglée")
 
     def test_unknown_content_never_raises(self):
         for text in ('bonjour', 'https://example.com/x', '', None, 42,
@@ -515,6 +699,28 @@ class TestScanDeskTour(HttpCase):
         self.assertEqual(record.scanned_by, user)
         self.assertEqual(record.duplicate_count, 1)
         self.assertTrue(record.invoice_id)
+
+    def test_keyboard_mismatch_tour(self):
+        """Clavier du poste et « Verr. Maj » quelconques : l'écran transmet
+        les touches physiques, la facture est créée quand même."""
+        ensure_xof(self.env)
+        new_test_user(
+            self.env, login='desk_tour_keys', password='desk_tour_keys',
+            groups='base.group_user,'
+            'invoice_qr_scanner.group_invoice_scanner_verificateur')
+        FneApi = type(self.env['fne.api.client'])
+        with patch.object(
+                FneApi, '_fetch_payload',
+                lambda self_api, qr_uuid: dict(FNE_PAYLOAD, token=qr_uuid)):
+            self.start_tour(
+                '/web#action=invoice_qr_scanner.action_invoice_scan_desk',
+                'invoice_scan_desk_keys_tour', login='desk_tour_keys')
+        record = self.env['invoice.scan.record'].search(
+            [('qr_uuid', '=', UUID_DEC)])
+        self.assertEqual(len(record), 1)
+        self.assertEqual(record.state, 'done')
+        self.assertEqual(record.qr_url, URL_DEC)
+        self.assertEqual(record.duplicate_count, 2)
 
     def test_manual_entry_tour(self):
         """DGI injoignable : formulaire sur la carte, scan refusé tant qu'il
