@@ -165,9 +165,13 @@ class InvoiceScanDesk(models.AbstractModel):
                 False, 'unknown', _("Lecture vide ou illisible"),
                 message=_("Rien d'exploitable n'a été reçu. Scannez à "
                           "nouveau le QR-code."))
-        for candidate, fixed in candidates:
-            candidate_options = dict(options, layout_fixed=fixed)
-            for handler in self._desk_handlers():
+        # Une reconnaissance après l'autre, chacune sur TOUTES les lectures :
+        # une reconnaissance stricte (facture DGI) passe ainsi sur toutes
+        # avant qu'une plus tolérante (connaissement) ne prenne une lecture
+        # déformée pour l'un de ses QR-codes.
+        for handler in self._desk_handlers():
+            for candidate, fixed in candidates:
+                candidate_options = dict(options, layout_fixed=fixed)
                 card, error = self._desk_contained(
                     lambda: handler(candidate, candidate_options),
                     raw=candidate)
