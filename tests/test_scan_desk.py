@@ -350,6 +350,26 @@ class TestScanDesk(TransactionCase):
         self.assertEqual(self.ScanRecord.search(
             [('qr_uuid', '=', UUID_DEC)]).qr_url, URL_DEC)
 
+    def test_strict_recognition_sees_every_reading_first(self):
+        """Une reconnaissance tolérante (connaissement d'un autre module) ne
+        prend pas une lecture déformée avant que la facture DGI n'ait été
+        cherchée dans toutes les lectures."""
+        Desk = type(self.Desk)
+        base = Desk._desk_handlers
+
+        def greedy(self_desk, text, options):
+            return self_desk._desk_card(False, 'error', "Pris à tort")
+
+        def handlers(self_desk):
+            return base(self_desk) + [
+                lambda text, options: greedy(self_desk, text, options)]
+
+        with patch.object(Desk, '_desk_handlers', handlers):
+            # Douchette française : la 1re relecture (anglaise) est déformée
+            card = self._scan_keys('ضصثقفغ' * 15, strokes(URL, FR_KEYS))
+        self.assertEqual(card['status'], 'success', card)
+        self.assertEqual(card['kind'], 'dgi')
+
     def test_unusable_keys_fall_back_on_the_text(self):
         for keys in ([['F5', 0]], 'n\'importe quoi', [['KeyA', 0]] * 3):
             card = self._scan_keys(URL, keys)
